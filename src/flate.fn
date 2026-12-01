@@ -1,0 +1,305 @@
+package flate
+
+import std.bytes
+
+extern c fn bufferNative(size u64) *u8 as flate_buffer
+extern c fn releaseNative(buffer *u8) void as flate_release
+extern c fn openNative(
+    inflating i32,
+    format i32,
+    level i32,
+    limit u64,
+    &handle u64
+) i32 as flate_open
+extern c fn closeNative(handle u64) void as flate_close
+extern c fn pushNative(
+    handle u64,
+    data *const u8,
+    size u64,
+    finish i32,
+    cut i32
+) i32 as flate_push
+extern c fn pendingNative(handle u64) u64 as flate_pending
+extern c fn endedNative(handle u64) i32 as flate_ended
+extern c fn takeNative(handle u64, out *u8) void as flate_take
+
+// The container a deflate stream travels in.
+enum Format {
+    // The bare stream of RFC 1951, as zip entries and PNG-less protocols
+    // carry it.
+    Raw
+    // The zlib wrapping of RFC 1950, with an Adler-32 check, as PNG and
+    // PDF use.
+    Zlib
+    // The gzip wrapping of RFC 1952, with a CRC-32 check. Members that
+    // follow one another read as one stream.
+    Gzip
+}
+
+// Tells why a stream could not be made or read.
+enum Error {
+    // A level or an argument is out of range.
+    Invalid
+    // The stream is damaged, or ends before it should.
+    Corrupt
+    // The output would pass the limit asked for.
+    TooLarge
+    // zlib failed, as when memory runs out.
+    Failed
+}
+
+// Says in words what went wrong.
+fn Describe(error Error) String {
+    match error {
+        Invalid: "invalid argument"
+        Corrupt: "flate: corrupt input"
+        TooLarge: "flate: output too large"
+        Failed: "flate: the library failed"
+    }
+}
+
+// Holds the level that compresses fastest.
+fn BestSpeed() i32 {
+    1
+}
+
+// Holds the level that compresses smallest.
+fn BestCompression() i32 {
+    9
+}
+
+// Holds zlib's own balance between the two.
+fn DefaultCompression() i32 {
+    0 - 1
+}
+
+fn errorOf(code i32) Error {
+    if code == 1 return .Invalid
+    if code == 2 return .Corrupt
+    if code == 3 return .TooLarge
+    .Failed
+}
+
+fn formatCode(format Format) i32 {
+    match format {
+        Raw: 0
+        Zlib: 1
+        Gzip: 2
+    }
+}
+
+fn opened(
+    inflating i32,
+    format Format,
+    level i32,
+    limit u64
+) Result<u64, Error> {
+    var handle u64 = 0
+    const kind = formatCode(format)
+    const code = openNative(inflating, kind, level, limit, &handle)
+    if code != 0 return .Err(errorOf(code))
+    .Ok(handle)
+}
+
+fn push(
+    handle u64,
+    data bytes.Bytes,
+    finish bool,
+    cut bool
+) Result<own bytes.Bytes, Error> {
+    const size = data.Len() else {
+        return .Err(.Invalid)
+    }
+    var finishing = 0
+    if finish {
+        finishing = 1
+    }
+    var cutting = 0
+    if cut {
+        cutting = 1
+    }
+    var code i32 = 1
+    // SAFETY: `source` holds `size` bytes until it is released here.
+    unsafe {
+        const source = bufferNative(size)
+        const filled = data.CopyToRaw(source, size)
+        match filled {
+            Ok: {
+                code = pushNative(handle, source, size, finishing, cutting)
+            }
+            Err(error): {}
+        }
+        releaseNative(source)
+    }
+    if code != 0 return .Err(errorOf(code))
+    taken(handle)
+}
+
+fn taken(handle u64) Result<own bytes.Bytes, Error> {
+    const size = pendingNative(handle)
+    // SAFETY: `target` holds `size` bytes until it is released here.
+    unsafe {
+        const target = bufferNative(size)
+        takeNative(handle, target)
+        const copied = bytes.CopyFromRaw(target, size)
+        releaseNative(target)
+        const value = copied else {
+            return .Err(.Failed)
+        }
+        return .Ok(value)
+    }
+    .Err(.Failed)
+}
+
+// Compresses data into a stream of its own at a level from
+// `DefaultCompression` to `BestCompression`.
+fn Compress(
+    format Format,
+    level i32,
+    data bytes.Bytes
+) Result<own bytes.Bytes, Error> {
+    const started = NewCompressor(format, level) else error {
+        return .Err(error)
+    }
+    var made = started
+    const body = made.Write(data) else error {
+        return .Err(error)
+    }
+    const tail = made.Finish() else error {
+        return .Err(error)
+    }
+    joined(body, tail)
+}
+
+fn joined(head bytes.Bytes, tail bytes.Bytes) Result<own bytes.Bytes, Error> {
+    const headSize = head.Len() else {
+        return .Err(.Failed)
+    }
+    const tailSize = tail.Len() else {
+        return .Err(.Failed)
+    }
+    const sized = bytes.NewBuilder(headSize + tailSize) else {
+        return .Err(.Failed)
+    }
+    var out = sized
+    out.Write(head) else {
+        return .Err(.Failed)
+    }
+    out.Write(tail) else {
+        return .Err(.Failed)
+    }
+    const made = out.Finish() else {
+        return .Err(.Failed)
+    }
+    .Ok(made)
+}
+
+// Decompresses a whole stream that must end within the data, refusing
+// one that would make more than `limit` bytes. What follows the end is
+// ignored.
+fn Decompress(
+    format Format,
+    data bytes.Bytes,
+    limit u64
+) Result<own bytes.Bytes, Error> {
+    if limit == 0 return .Err(.Invalid)
+    const handle = opened(1, format, 0, limit) else error {
+        return .Err(error)
+    }
+    const out = push(handle, data, false, false)
+    const ended = endedNative(handle) != 0
+    closeNative(handle)
+    const made = out else error {
+        return .Err(error)
+    }
+    if !ended return .Err(.Corrupt)
+    .Ok(made)
+}
+
+// Decompresses the first `size` bytes of a stream, as a reader that
+// fills a buffer of that size: what follows them is not looked at, and
+// fewer come back when the stream or the data ends first.
+fn DecompressPrefix(
+    format Format,
+    data bytes.Bytes,
+    size u64
+) Result<own bytes.Bytes, Error> {
+    if size == 0 return .Ok(bytes.FromText(""))
+    const handle = opened(1, format, 0, size) else error {
+        return .Err(error)
+    }
+    const out = push(handle, data, false, true)
+    closeNative(handle)
+    out
+}
+
+// A stream being compressed a piece at a time.
+struct Compressor {
+    handle u64
+
+    // Compresses the next piece and returns the bytes of the stream that
+    // are ready.
+    fn Write(&self, data bytes.Bytes) Result<own bytes.Bytes, Error> {
+        if self.handle == 0 return .Err(.Invalid)
+        push(self.handle, data, false, false)
+    }
+
+    // Ends the stream and returns its last bytes. Nothing may be
+    // written after it.
+    fn Finish(&self) Result<own bytes.Bytes, Error> {
+        if self.handle == 0 return .Err(.Invalid)
+        const out = push(self.handle, bytes.FromText(""), true, false)
+        closeNative(self.handle)
+        self.handle = 0
+        out
+    }
+
+    fn drop(&self) void {
+        if self.handle == 0 return
+        closeNative(self.handle)
+        self.handle = 0
+    }
+}
+
+// Starts a stream to compress at a level from `DefaultCompression` to
+// `BestCompression`.
+fn NewCompressor(format Format, level i32) Result<own Compressor, Error> {
+    const handle = opened(0, format, level, 0) else error {
+        return .Err(error)
+    }
+    .Ok(own Compressor { handle = handle })
+}
+
+// A stream being decompressed a piece at a time.
+struct Decompressor {
+    handle u64
+
+    // Takes the next piece of the stream and returns what it decompressed
+    // to. Pieces after the end of the stream are ignored.
+    fn Feed(&self, data bytes.Bytes) Result<own bytes.Bytes, Error> {
+        if self.handle == 0 return .Err(.Invalid)
+        push(self.handle, data, false, false)
+    }
+
+    // Tells whether the stream reached its end; one that has not when
+    // the data runs out was cut short.
+    fn Ended(self) bool {
+        if self.handle == 0 return false
+        endedNative(self.handle) != 0
+    }
+
+    fn drop(&self) void {
+        if self.handle == 0 return
+        closeNative(self.handle)
+        self.handle = 0
+    }
+}
+
+// Starts a stream to decompress. With a `limit` other than 0, the
+// stream fails once it would make more bytes than that in all.
+fn NewDecompressor(format Format, limit u64) Result<own Decompressor, Error> {
+    const handle = opened(1, format, 0, limit) else error {
+        return .Err(error)
+    }
+    .Ok(own Decompressor { handle = handle })
+}

@@ -1,0 +1,230 @@
+package flate
+
+import std.bytes
+import std.env
+import std.fs
+import std.parse
+import std.text
+import texts
+
+fn hexOf(value String) own bytes.Bytes {
+    if value == "-" return bytes.FromText("")
+    const read = texts.FromHex(value) else {
+        return bytes.FromText("")
+    }
+    read
+}
+
+fn vectors(kind String) texts.List {
+    var out = texts.NewList()
+    const content = fs.ReadTextSync("testdata/vectors.txt", 4194304) else {
+        return out
+    }
+    const lines = texts.Lines(content)
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        if text.StartsWith(line, kind + " ") {
+            out.Append(text.Copy(line))
+        }
+    }
+    out
+}
+
+fn formatOf(name String) Format {
+    if name == "raw" return .Raw
+    if name == "zlib" return .Zlib
+    .Gzip
+}
+
+fn shown(result Result<own bytes.Bytes, Error>) String {
+    match result {
+        Ok(data): {
+            const size = data.Len() else {
+                return "?"
+            }
+            if size == 0 return "-"
+            texts.Hex(data)
+        }
+        Err(error): Describe(error)
+    }
+}
+
+fn lengthOf(data bytes.Bytes) u64 {
+    const measured = data.Len() else {
+        return 0
+    }
+    measured
+}
+
+fn report() String {
+    const configured = env.Get("TMPDIR") else {
+        return "/tmp/flate-report.txt"
+    }
+    match configured {
+        Some(path): text.Copy(path) + "/flate-report.txt"
+        None: "/tmp/flate-report.txt"
+    }
+}
+
+test "streams made by Go decompress to what Go compressed" {
+    var cases = texts.NewList()
+    const names = texts.Fields("raw zlib gzip")
+    var kind = 0
+    while kind < names.Len() {
+        const found = vectors(names.At(kind))
+        kind += 1
+        var at = 0
+        while at < found.Len() {
+            cases.Append(text.Copy(found.At(at)))
+            at += 1
+        }
+    }
+    expect(cases.Len() == 30)
+    var index = 0
+    while index < cases.Len() {
+        const f = texts.Fields(cases.At(index))
+        index += 1
+        const packed = hexOf(f.At(2))
+        const got = Decompress(formatOf(f.At(0)), packed, 1048576)
+        expect(shown(got) == f.At(3))
+    }
+}
+
+test "streams made here decompress back, and Go reads them" {
+    var lines = ""
+    var index = 0
+    const cases = vectors("gzip")
+    while index < cases.Len() {
+        const f = texts.Fields(cases.At(index))
+        index += 1
+        const data = hexOf(f.At(3))
+        const level = parse.I32(f.At(1)) else {
+            panic("level")
+        }
+        const names = texts.Fields("raw zlib gzip")
+        var kind = 0
+        while kind < names.Len() {
+            const name = names.At(kind)
+            kind += 1
+            const packed = Compress(formatOf(name), level, data) else error {
+                panic(Describe(error))
+            }
+            const back = Decompress(formatOf(name), packed, 1048576)
+            expect(shown(back) == f.At(3))
+            lines += name + " " + shown(.Ok(packed)) + " " + f.At(3) + "\n"
+        }
+    }
+    fs.WriteTextAtomic(report(), lines, 16777216) else {
+        panic("cannot write the report")
+    }
+}
+
+test "gzip members that follow one another read as one stream" {
+    const f = texts.Fields(vectors("members").At(0))
+    const got = Decompress(.Gzip, hexOf(f.At(1)), 4096)
+    expect(shown(got) == f.At(2))
+}
+
+test "a stream cut short or damaged is refused" {
+    const cut = texts.Fields(vectors("cut").At(0))
+    const short = Decompress(.Zlib, hexOf(cut.At(1)), 1048576)
+    expect(shown(short) == "flate: corrupt input")
+    const damaged = texts.Fields(vectors("damaged").At(0))
+    const read = Decompress(.Zlib, hexOf(damaged.At(1)), 1048576)
+    expect(shown(read) == "flate: corrupt input")
+    const empty = Decompress(.Zlib, bytes.FromText(""), 16)
+    expect(shown(empty) == "flate: corrupt input")
+}
+
+test "bytes after the end of a stream are ignored" {
+    const f = texts.Fields(vectors("trailing").At(0))
+    expect(shown(Decompress(.Raw, hexOf(f.At(1)), 4096)) == f.At(2))
+}
+
+test "the limit refuses a stream that makes more" {
+    const f = texts.Fields(vectors("trailing").At(0))
+    const over = Decompress(.Raw, hexOf(f.At(1)), 499)
+    expect(shown(over) == "flate: output too large")
+    expect(shown(Decompress(.Raw, hexOf(f.At(1)), 500)) == f.At(2))
+}
+
+test "a prefix stops where it is asked to, or where the stream ends" {
+    const f = texts.Fields(vectors("trailing").At(0))
+    const whole = hexOf(f.At(2))
+    const first = DecompressPrefix(.Raw, hexOf(f.At(1)), 120)
+    const wanted = whole.Slice(0, 120) else {
+        panic("slice")
+    }
+    expect(shown(first) == texts.Hex(wanted))
+    const all = DecompressPrefix(.Raw, hexOf(f.At(1)), 9000)
+    expect(shown(all) == f.At(2))
+    const cut = texts.Fields(vectors("cut").At(0))
+    const some = DecompressPrefix(.Zlib, hexOf(cut.At(1)), 3000) else error {
+        panic(Describe(error))
+    }
+    expect(lengthOf(some) > 0 && lengthOf(some) < 3000)
+}
+
+test "pieces fed one at a time make the same bytes" {
+    const f = texts.Fields(vectors("gzip").At(8))
+    const data = hexOf(f.At(3))
+    const started = NewCompressor(.Gzip, 6) else error {
+        panic(Describe(error))
+    }
+    var made = started
+    var packed = ""
+    var at u64 = 0
+    const size = lengthOf(data)
+    while at < size {
+        var end = at + 777
+        if end > size {
+            end = size
+        }
+        const piece = data.Slice(at, end) else {
+            panic("slice")
+        }
+        const out = made.Write(piece) else error {
+            panic(Describe(error))
+        }
+        packed += shown(.Ok(out))
+        at = end
+    }
+    const tail = made.Finish() else error {
+        panic(Describe(error))
+    }
+    packed += shown(.Ok(tail))
+    const stream = texts.FromHex(texts.Replace(packed, "-", "")) else {
+        panic("hex")
+    }
+    const opened = NewDecompressor(.Gzip, 0) else error {
+        panic(Describe(error))
+    }
+    var reader = opened
+    var plain = ""
+    at = 0
+    const streamSize = lengthOf(stream)
+    while at < streamSize {
+        var end = at + 333
+        if end > streamSize {
+            end = streamSize
+        }
+        const piece = stream.Slice(at, end) else {
+            panic("slice")
+        }
+        const out = reader.Feed(piece) else error {
+            panic(Describe(error))
+        }
+        plain += shown(.Ok(out))
+        at = end
+    }
+    expect(reader.Ended())
+    expect(texts.Replace(plain, "-", "") == f.At(3))
+}
+
+test "levels outside the range are refused" {
+    expect(shown(Compress(.Raw, 10, bytes.FromText("x"))) == "invalid argument")
+    const low = Compress(.Raw, 0 - 2, bytes.FromText("x"))
+    expect(shown(low) == "invalid argument")
+}

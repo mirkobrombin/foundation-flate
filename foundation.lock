@@ -1,0 +1,6 @@
+format foundation.lock/v1
+root flate 0.1.0
+target linux
+foreign c flate-native 0.1.0 path native abi c/v1 sha256:318d1584052c9a8e7e4fe04146a45cc4975db4e5cc1c2bc0e491a4effe788192
+package texts 0.1.8 sha256:6999aabe097519d24cf86eb1a0a2dbbea285043c8decd09d258afaed91a6e938 registry foundation
+edge flate texts
