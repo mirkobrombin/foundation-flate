@@ -2,27 +2,6 @@ package flate
 
 import std.bytes
 
-extern c fn bufferNative(size u64) *u8 as flate_buffer
-extern c fn releaseNative(buffer *u8) void as flate_release
-extern c fn openNative(
-    inflating i32,
-    format i32,
-    level i32,
-    limit u64,
-    &handle u64
-) i32 as flate_open
-extern c fn closeNative(handle u64) void as flate_close
-extern c fn pushNative(
-    handle u64,
-    data *const u8,
-    size u64,
-    finish i32,
-    cut i32
-) i32 as flate_push
-extern c fn pendingNative(handle u64) u64 as flate_pending
-extern c fn endedNative(handle u64) i32 as flate_ended
-extern c fn takeNative(handle u64, out *u8) void as flate_take
-
 // The container a deflate stream travels in.
 enum Format {
     // The bare stream of RFC 1951, as zip entries and PNG-less protocols
@@ -94,11 +73,10 @@ fn opened(
     level i32,
     limit u64
 ) Result<u64, Error> {
-    var handle u64 = 0
-    const kind = formatCode(format)
-    const code = openNative(inflating, kind, level, limit, &handle)
-    if code != 0 return .Err(errorOf(code))
-    .Ok(handle)
+    match openStream(inflating != 0, formatCode(format), level, limit) {
+        Ok(handle): .Ok(handle)
+        Err(code): .Err(errorOf(code))
+    }
 }
 
 fn push(
@@ -110,45 +88,28 @@ fn push(
     const size = data.Len() else {
         return .Err(.Invalid)
     }
-    var finishing = 0
-    if finish {
-        finishing = 1
-    }
-    var cutting = 0
-    if cut {
-        cutting = 1
-    }
     var code i32 = 1
+    const source = allocate(size)
     // SAFETY: `source` holds `size` bytes until it is released here.
     unsafe {
-        const source = bufferNative(size)
         const filled = data.CopyToRaw(source, size)
         match filled {
             Ok: {
-                code = pushNative(handle, source, size, finishing, cutting)
+                code = pushStream(handle, source, size, finish, cut)
             }
             Err(error): {}
         }
-        releaseNative(source)
     }
+    release(source)
     if code != 0 return .Err(errorOf(code))
     taken(handle)
 }
 
 fn taken(handle u64) Result<own bytes.Bytes, Error> {
-    const size = pendingNative(handle)
-    // SAFETY: `target` holds `size` bytes until it is released here.
-    unsafe {
-        const target = bufferNative(size)
-        takeNative(handle, target)
-        const copied = bytes.CopyFromRaw(target, size)
-        releaseNative(target)
-        const value = copied else {
-            return .Err(.Failed)
-        }
-        return .Ok(value)
+    match takeOut(handle) {
+        Some(value): .Ok(value)
+        None: .Err(.Failed)
     }
-    .Err(.Failed)
 }
 
 // Compresses data into a stream of its own at a level from
@@ -207,8 +168,8 @@ fn Decompress(
         return .Err(error)
     }
     const out = push(handle, data, false, false)
-    const ended = endedNative(handle) != 0
-    closeNative(handle)
+    const ended = endedOf(handle)
+    closeStream(handle)
     const made = out else error {
         return .Err(error)
     }
@@ -229,7 +190,7 @@ fn DecompressPrefix(
         return .Err(error)
     }
     const out = push(handle, data, false, true)
-    closeNative(handle)
+    closeStream(handle)
     out
 }
 
@@ -249,14 +210,14 @@ struct Compressor {
     fn Finish(&self) Result<own bytes.Bytes, Error> {
         if self.handle == 0 return .Err(.Invalid)
         const out = push(self.handle, bytes.FromText(""), true, false)
-        closeNative(self.handle)
+        closeStream(self.handle)
         self.handle = 0
         out
     }
 
     fn drop(&self) void {
         if self.handle == 0 return
-        closeNative(self.handle)
+        closeStream(self.handle)
         self.handle = 0
     }
 }
@@ -285,12 +246,12 @@ struct Decompressor {
     // the data runs out was cut short.
     fn Ended(self) bool {
         if self.handle == 0 return false
-        endedNative(self.handle) != 0
+        endedOf(self.handle)
     }
 
     fn drop(&self) void {
         if self.handle == 0 return
-        closeNative(self.handle)
+        closeStream(self.handle)
         self.handle = 0
     }
 }

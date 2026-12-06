@@ -1,7 +1,7 @@
 # flate
 
-Deflate compression for Foundation programs on Linux, done by zlib through a small C file, in the
-three containers that carry it: bare (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952).
+Deflate compression for Foundation programs on Linux, done by zlib, in the three containers that
+carry it: bare (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952).
 
 | Use | Functions |
 | --- | --- |

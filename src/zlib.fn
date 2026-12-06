@@ -1,0 +1,426 @@
+package flate
+
+import std.bytes
+
+@layout(c)
+struct zStream {
+    NextIn *const u8
+    AvailIn u32
+    TotalIn u64
+    NextOut *u8
+    AvailOut u32
+    TotalOut u64
+    Message *const u8
+    Internal *void
+    Allocate *void
+    Release *void
+    Opaque *void
+    DataType i32
+    Adler u64
+    Reserved u64
+}
+
+@layout(c)
+struct gzHeader {
+    Text i32
+    Time u64
+    ExtraFlags i32
+    System i32
+    Extra *u8
+    ExtraLength u32
+    ExtraMax u32
+    Name *u8
+    NameMax u32
+    Comment *u8
+    CommentMax u32
+    HeaderCrc i32
+    Done i32
+}
+
+@layout(c)
+struct streamState {
+    Stream zStream
+    Header gzHeader
+    Inflating bool
+    Format i32
+    Ended bool
+    Limit u64
+    Made u64
+    Out *u8
+    Used u64
+    Room u64
+}
+
+extern c fn zeroedMemory(count usize, size usize) *void as calloc
+extern c fn releaseMemory(memory *void) void as free
+extern c fn zlibVersion() *const u8 as zlibVersion
+extern c fn inflateStart(
+    stream *zStream,
+    bits i32,
+    version *const u8,
+    size i32
+) i32 as inflateInit2_
+extern c fn deflateStart(
+    stream *zStream,
+    level i32,
+    method i32,
+    bits i32,
+    memory i32,
+    strategy i32,
+    version *const u8,
+    size i32
+) i32 as deflateInit2_
+extern c fn deflateHeader(stream *zStream, header *gzHeader) i32 as deflateSetHeader
+extern c fn inflateStep(stream *zStream, flush i32) i32 as inflate
+extern c fn deflateStep(stream *zStream, flush i32) i32 as deflate
+extern c fn inflateFinish(stream *zStream) i32 as inflateEnd
+extern c fn deflateFinish(stream *zStream) i32 as deflateEnd
+extern c fn inflateRestart(stream *zStream) i32 as inflateReset
+
+fn zOk() i32 {
+    0
+}
+
+fn zStreamEnd() i32 {
+    1
+}
+
+fn zNeedDictionary() i32 {
+    2
+}
+
+fn zDataError() i32 {
+    -3
+}
+
+fn zMemoryError() i32 {
+    -4
+}
+
+fn zBufferError() i32 {
+    -5
+}
+
+fn zFinish() i32 {
+    4
+}
+
+fn stepSize() u64 {
+    16384
+}
+
+fn widest() u64 {
+    4294967295
+}
+
+fn codeOk() i32 {
+    0
+}
+
+fn codeInvalid() i32 {
+    1
+}
+
+fn codeCorrupt() i32 {
+    2
+}
+
+fn codeTooLarge() i32 {
+    3
+}
+
+fn codeFailed() i32 {
+    4
+}
+
+fn allocate(size u64) *u8 {
+    var count = size
+    if count == 0 {
+        count = 1
+    }
+    // SAFETY: null from calloc is refused before use.
+    unsafe {
+        const memory = zeroedMemory(usize.From(count), 1)
+        if isNull(memory) {
+            panic("out of memory")
+        }
+        return pointerCast<*u8>(memory)
+    }
+    panic("out of memory")
+}
+
+fn release(memory *u8) void {
+    // SAFETY: the memory came from `allocate`, or is null, which free ignores.
+    unsafe {
+        releaseMemory(pointerCast<*void>(memory))
+    }
+}
+
+fn windowBits(format i32) i32 {
+    if format == 0 return -15
+    if format == 2 return 31
+    15
+}
+
+fn stateOf(handle u64) *streamState {
+    // SAFETY: handles are addresses of states made by `openStream`.
+    unsafe {
+        return pointerCast<*streamState>(handle)
+    }
+    null<*streamState>()
+}
+
+// Opens a stream and returns its handle. A compressor takes a level from
+// -1 to 9; a decompressor stops making output at `limit` bytes when
+// `limit` is not 0.
+fn openStream(
+    inflating bool,
+    format i32,
+    level i32,
+    limit u64
+) Result<u64, i32> {
+    if format < 0 || format > 2 || level < -1 || level > 9 return .Err(codeInvalid())
+    const memory = allocate(sizeOf<streamState>())
+    var code i32 = 0
+    // SAFETY: `state` is zeroed memory the size of a stream state.
+    unsafe {
+        const state = pointerCast<*streamState>(memory)
+        (*state).Inflating = inflating
+        (*state).Format = format
+        (*state).Limit = limit
+        const stream = pointerCast<*zStream>(state)
+        const size = streamSize()
+        if inflating {
+            code = inflateStart(stream, windowBits(format), zlibVersion(), size)
+        }
+        if !inflating {
+            code = deflateStart(stream, level, 8, windowBits(format), 8, 0, zlibVersion(), size)
+            if code == zOk() && format == 2 {
+                (*state).Header.System = 255
+                const base = pointerCast<*u8>(state)
+                const header = pointerCast<*gzHeader>(base + offsetOf<streamState>("Header"))
+                code = deflateHeader(stream, header)
+            }
+        }
+        if code != zOk() {
+            release(memory)
+            return .Err(codeFailed())
+        }
+        return .Ok(pointerCast<u64>(state))
+    }
+    .Err(codeFailed())
+}
+
+fn closeStream(handle u64) void {
+    if handle == 0 return
+    const state = stateOf(handle)
+    // SAFETY: `state` is live until it is released here.
+    unsafe {
+        const stream = pointerCast<*zStream>(state)
+        if (*state).Inflating {
+            discard inflateFinish(stream)
+        }
+        if !(*state).Inflating {
+            discard deflateFinish(stream)
+        }
+        release((*state).Out)
+        release(pointerCast<*u8>(state))
+    }
+}
+
+fn grow(state *streamState, wanted u64) bool {
+    // SAFETY: `state` is live and `Out` holds `Used` bytes.
+    unsafe {
+        const used = (*state).Used
+        var room = (*state).Room
+        if room - used >= wanted return true
+        if room == 0 {
+            room = 4096
+        }
+        while room - used < wanted {
+            if room > 9223372036854775807 return false
+            room = room * 2
+        }
+        const bigger = allocate(room)
+        var index u64 = 0
+        while index < used {
+            *(bigger + usize.From(index)) = *((*state).Out + usize.From(index))
+            index += 1
+        }
+        release((*state).Out)
+        (*state).Out = bigger
+        (*state).Room = room
+    }
+    true
+}
+
+fn smaller(first u64, second u64) u64 {
+    if first < second return first
+    second
+}
+
+fn deflateMore(state *streamState, finish bool) i32 {
+    // SAFETY: `state` is live, and `Out` has the room `grow` made.
+    unsafe {
+        const stream = pointerCast<*zStream>(state)
+        while true {
+            if !grow(state, stepSize()) return codeTooLarge()
+            const space = smaller((*state).Room - (*state).Used, widest())
+            (*state).Stream.NextOut = (*state).Out + usize.From((*state).Used)
+            const room = word(space)
+            (*state).Stream.AvailOut = room
+            var flush i32 = 0
+            if finish {
+                flush = zFinish()
+            }
+            const code = deflateStep(stream, flush)
+            (*state).Used = (*state).Used + space - u64.From((*state).Stream.AvailOut)
+            if code == zStreamEnd() {
+                (*state).Ended = true
+                return codeOk()
+            }
+            if code != zOk() && code != zBufferError() return codeFailed()
+            if (*state).Stream.AvailIn == 0 && (*state).Stream.AvailOut != 0 return codeOk()
+        }
+    }
+    codeFailed()
+}
+
+fn inflateMore(state *streamState, cut bool) i32 {
+    // SAFETY: `state` is live, and `Out` has the room `grow` made.
+    unsafe {
+        const stream = pointerCast<*zStream>(state)
+        while true {
+            if (*state).Ended return codeOk()
+            if !grow(state, stepSize()) return codeTooLarge()
+            var space = (*state).Room - (*state).Used
+            if (*state).Limit > 0 {
+                const left = (*state).Limit - (*state).Made
+                if left == 0 && cut {
+                    (*state).Ended = true
+                    return codeOk()
+                }
+                if left == 0 {
+                    space = 1
+                }
+                if left != 0 && space > left {
+                    space = left
+                }
+            }
+            space = smaller(space, widest())
+            (*state).Stream.NextOut = (*state).Out + usize.From((*state).Used)
+            const room = word(space)
+            (*state).Stream.AvailOut = room
+            const code = inflateStep(stream, 0)
+            const made = space - u64.From((*state).Stream.AvailOut)
+            if (*state).Limit > 0 && (*state).Made + made > (*state).Limit return codeTooLarge()
+            (*state).Used = (*state).Used + made
+            (*state).Made = (*state).Made + made
+            if code == zStreamEnd() {
+                if (*state).Format == 2 && (*state).Stream.AvailIn > 0 {
+                    if inflateRestart(stream) != zOk() return codeFailed()
+                    continue
+                }
+                (*state).Ended = true
+                return codeOk()
+            }
+            if code == zDataError() || code == zNeedDictionary() return codeCorrupt()
+            if code == zMemoryError() return codeFailed()
+            const drained = (*state).Stream.AvailIn == 0 && (*state).Stream.AvailOut != 0
+            if code == zBufferError() || drained {
+                if (*state).Limit > 0 && (*state).Made == (*state).Limit && cut continue
+                return codeOk()
+            }
+        }
+    }
+    codeFailed()
+}
+
+// Gives a stream the next bytes. A compressor ends its stream when
+// `finish` is set; a decompressor stops at the end of its stream and
+// ignores what follows.
+fn pushStream(
+    handle u64,
+    data *const u8,
+    size u64,
+    finish bool,
+    cut bool
+) i32 {
+    if handle == 0 return codeInvalid()
+    const state = stateOf(handle)
+    var code = codeOk()
+    var rest = size
+    var next = data
+    // SAFETY: `state` is live and `data` holds `size` bytes.
+    unsafe {
+        if (*state).Ended return codeOk()
+        while code == codeOk() {
+            const part = smaller(rest, widest())
+            (*state).Stream.NextIn = next
+            const given = word(part)
+            (*state).Stream.AvailIn = given
+            if (*state).Inflating {
+                code = inflateMore(state, cut)
+            }
+            if !(*state).Inflating {
+                code = deflateMore(state, finish && part == rest)
+            }
+            const taken = part - u64.From((*state).Stream.AvailIn)
+            next = next + usize.From(taken)
+            rest -= taken
+            if rest == 0 || (*state).Ended break
+        }
+        (*state).Stream.NextIn = null<*const u8>()
+        (*state).Stream.AvailIn = 0
+    }
+    code
+}
+
+fn pendingOf(handle u64) u64 {
+    if handle == 0 return 0
+    // SAFETY: the handle names a live state.
+    unsafe {
+        return (*stateOf(handle)).Used
+    }
+    0
+}
+
+fn endedOf(handle u64) bool {
+    if handle == 0 return false
+    // SAFETY: the handle names a live state.
+    unsafe {
+        return (*stateOf(handle)).Ended
+    }
+    false
+}
+
+// Returns the waiting bytes and forgets them.
+fn takeOut(handle u64) Option<own bytes.Bytes> {
+    const size = pendingOf(handle)
+    if size == 0 return .Some(bytes.FromText(""))
+    const state = stateOf(handle)
+    // SAFETY: `Out` holds `Used` bytes.
+    unsafe {
+        const copied = bytes.CopyFromRaw((*state).Out, size)
+        (*state).Used = 0
+        return match copied {
+            Ok(value): .Some(value)
+            Err(error): .None
+        }
+    }
+    .None
+}
+
+fn word(value u64) u32 {
+    match u32.From(value) {
+        Ok(found): found
+        Err(error): 4294967295
+    }
+}
+
+fn streamSize() i32 {
+    match i32.From(sizeOf<zStream>()) {
+        Ok(found): found
+        Err(error): 0
+    }
+}
