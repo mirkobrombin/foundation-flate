@@ -1,0 +1,39 @@
+package flate
+
+import std.bytes
+
+// Returns the CRC-32 of `data` as zlib, gzip, PNG and STUN compute it
+// (IEEE 802.3, reflected).
+fn Crc32(data bytes.Bytes) u32 {
+    UpdateCrc32(0, data)
+}
+
+// Continues a CRC-32 over more data: `UpdateCrc32(Crc32(a), b)` equals the
+// CRC-32 of `a` followed by `b`.
+fn UpdateCrc32(crc u32, data bytes.Bytes) u32 {
+    var value u64 = u64.From(crc) ^ 4294967295
+    const size = data.Len() else {
+        return crc
+    }
+    var at u64 = 0
+    while at < size {
+        const next = data.At(at) else {
+            break
+        }
+        value = value ^ next
+        var bit = 0
+        while bit < 8 {
+            if (value & 1) != 0 {
+                value = (value >> 1) ^ 3988292384
+            } else {
+                value = value >> 1
+            }
+            bit += 1
+        }
+        at += 1
+    }
+    const finished = u32.From((value ^ 4294967295) & 4294967295) else {
+        return 0
+    }
+    finished
+}

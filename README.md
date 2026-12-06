@@ -8,6 +8,7 @@ three containers that carry it: bare (RFC 1951), zlib (RFC 1950) and gzip (RFC 1
 | Whole buffers | `Compress`, `Decompress`, `DecompressPrefix` |
 | A piece at a time | `NewCompressor`, `Compressor.Write`, `Compressor.Finish`, `NewDecompressor`, `Decompressor.Feed`, `Decompressor.Ended` |
 | Levels | `BestSpeed`, `BestCompression`, `DefaultCompression` |
+| Checksum | `Crc32`, `UpdateCrc32` (the CRC-32 of zlib, gzip and PNG) |
 
 Reading follows Go's `compress` readers: bytes after the end of a stream are ignored, gzip members
 that follow one another read as one stream, and a stream that stops early is `Corrupt`.

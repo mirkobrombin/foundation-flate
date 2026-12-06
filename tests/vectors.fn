@@ -228,3 +228,25 @@ test "levels outside the range are refused" {
     const low = Compress(.Raw, 0 - 2, bytes.FromText("x"))
     expect(shown(low) == "invalid argument")
 }
+
+test "CRC-32 matches zlib's crc32" {
+    expect(Crc32(bytes.FromText("")) == 0)
+    expect(Crc32(bytes.FromText("a")) == 3904355907)
+    expect(Crc32(bytes.FromText("123456789")) == 3421780262)
+    const first = Crc32(bytes.FromText("1234"))
+    expect(UpdateCrc32(first, bytes.FromText("56789")) == 3421780262)
+    const made = bytes.NewBuilder(1024) else {
+        panic("out of memory")
+    }
+    var all = made
+    var at u64 = 0
+    while at < 1024 {
+        // The builder was made for every byte.
+        discard all.WriteByte(at % 256)
+        at += 1
+    }
+    const data = all.Finish() else {
+        panic("out of memory")
+    }
+    expect(Crc32(data) == 3070970918)
+}
